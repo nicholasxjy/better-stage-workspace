@@ -147,7 +147,8 @@ struct LayoutConfigTests {
     @Test(arguments: [
         ("focus up", Command.focus(.up)), ("swap left", .swap(.left)), ("resize grow", .resize(.grow)),
         ("resize shrink", .resize(.shrink)), ("balance", .balance), ("rotate", .rotate),
-        ("toggle-layout", .toggleLayout), ("toggle-float", .toggleFloat),
+        ("toggle-layout", .toggleLayout), ("toggle-float", .toggleFloat), ("layout scroll", .setLayout(.scroll)),
+        ("consume-or-expel right", .consumeOrExpel(.right)), ("cycle-column-width", .cycleColumnWidth),
     ])
     func tilingCommandsParse(text: String, expected: Command) throws {
         let result = try resolve(#"{ "hotkeys": { "cmd+alt+k": "\#(text)" } }"#)
@@ -156,8 +157,28 @@ struct LayoutConfigTests {
     }
 
     @Test func badTilingArgumentsWarn() throws {
-        let result = try resolve(#"{ "hotkeys": { "cmd+alt+k": "focus sideways", "cmd+alt+j": "resize huge" } }"#)
-        #expect(result.warnings.count == 2)
+        let result = try resolve("""
+        { "hotkeys": { "cmd+alt+k": "focus sideways", "cmd+alt+j": "resize huge", "cmd+alt+l": "layout grid",
+                       "cmd+alt+h": "consume-or-expel up" } }
+        """)
+        #expect(result.warnings.count == 4)
+    }
+
+    @Test func scrollIsALayout() throws {
+        let result = try resolve(#"{ "layout": { "default": "scroll" }, "workspaces": [ { "layout": "float" } ] }"#)
+        #expect(result.warnings.isEmpty)
+        #expect(result.config.layout.defaultMode == .scroll)
+        let state = WorkspaceState(config: result.config, displays: [Fixtures.laptop])
+        // toggle-layout leaves free layout for the default tiling layout.
+        #expect(state.workspaces[0].tilingLayout == .scroll)
+    }
+
+    @Test func scrollCommandsHaveDefaultKeys() throws {
+        let map = bindings(try resolve("{}"))
+        let ctrlAlt: Set<KeyModifier> = [.control, .option]
+        #expect(map[KeyCombo(key: "[", modifiers: ctrlAlt)] == .consumeOrExpel(.left))
+        #expect(map[KeyCombo(key: "]", modifiers: ctrlAlt)] == .consumeOrExpel(.right))
+        #expect(map[KeyCombo(key: "w", modifiers: ctrlAlt)] == .cycleColumnWidth)
     }
 }
 

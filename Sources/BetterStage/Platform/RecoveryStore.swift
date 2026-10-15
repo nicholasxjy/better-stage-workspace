@@ -2,7 +2,7 @@ import Foundation
 import WorkspaceCore
 
 /// Remembers logical frames, membership and layouts of managed windows so parked windows can be
-/// brought back after a crash, and so a restart keeps windows in their workspaces and BSP cells
+/// brought back after a crash, and so a restart keeps windows in their workspaces, BSP cells and columns
 /// while the owning apps keep running (window IDs do not survive an app relaunch).
 struct RecoveryStore {
     struct Entry: Codable {
@@ -18,6 +18,9 @@ struct RecoveryStore {
         let workspaceIndex: Int
         let layout: LayoutMode
         let tree: BSPTree
+        /// Absent in files written before the scroll layout.
+        var columns: ScrollColumns?
+        var tilingLayout: LayoutMode?
     }
 
     struct Snapshot: Codable {
@@ -74,7 +77,10 @@ struct RecoveryStore {
         }
         // Stable order, so an unchanged state encodes to the same bytes.
         snapshot.windows.sort { $0.windowID < $1.windowID }
-        snapshot.layouts = state.workspaces.map { LayoutEntry(workspaceIndex: $0.index, layout: $0.layout, tree: $0.tree) }
+        snapshot.layouts = state.workspaces.map {
+            LayoutEntry(workspaceIndex: $0.index, layout: $0.layout, tree: $0.tree, columns: $0.columns,
+                        tilingLayout: $0.tilingLayout)
+        }
         return try? JSONEncoder().encode(snapshot)
     }
 

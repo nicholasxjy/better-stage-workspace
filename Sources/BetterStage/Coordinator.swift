@@ -12,9 +12,9 @@ protocol FrameSource: AnyObject {
 extension WindowCaptureService: FrameSource {}
 
 /// Glue between the pure workspace model and the system: window events in, window placement,
-/// focus, previews and strips out. Tiled windows are placed by their workspace's BSP tree and
-/// kept there by the placement supervisor; the user's drags and edge resizes on them are
-/// translated back into tree operations.
+/// focus, previews and strips out. Tiled windows are placed by their workspace's BSP tree or
+/// scroll columns and kept there by the placement supervisor; the user's drags and edge resizes
+/// on them are translated back into tree and column operations.
 @MainActor
 final class Coordinator: WindowTrackerDelegate {
     private(set) var state: WorkspaceState
@@ -189,8 +189,8 @@ final class Coordinator: WindowTrackerDelegate {
         let loaded = ConfigStore.load()
         warnings = loaded.warnings
         config = loaded.config
-        // Rebuild membership by workspace index so windows stay where they are; existing layouts
-        // and trees are kept, new gaps and defaults apply to them from now on.
+        // Rebuild membership by workspace index so windows stay where they are; existing layouts,
+        // trees and columns are kept, new gaps and defaults apply to them from now on.
         let old = state
         var fresh = WorkspaceState(config: loaded.config, displays: Displays.current())
         for ws in old.workspaces {
@@ -204,7 +204,9 @@ final class Coordinator: WindowTrackerDelegate {
                 fresh.setFullscreen(id, window.isFullscreen)
                 if window.isAppHidden { fresh.setAppHidden(pid: window.pid, true) }
             }
-            if let hint { fresh.restoreLayout(of: hint, mode: ws.layout, tree: ws.tree) }
+            if let hint {
+                fresh.restoreLayout(of: hint, mode: ws.layout, tree: ws.tree, columns: ws.columns, tilingLayout: ws.tilingLayout)
+            }
         }
         for (display, active) in old.activeWorkspace {
             guard let index = old.workspace(active)?.index,
@@ -331,16 +333,17 @@ final class Coordinator: WindowTrackerDelegate {
         return .init(id: id, pid: window.pid, element: element, target: target, followup: followup)
     }
 
-    /// The app keeps the window larger than its cell: it floats at that size over the cell. A
-    /// window that went to native full screen meanwhile only gives its cell back.
+    /// The app keeps the window larger than its cell: a scroll column widens to fit it, otherwise
+    /// it floats at that size over the cell. A window that went to native full screen meanwhile
+    /// only gives its cell back.
     private func windowRefusedCell(_ id: WindowID, size: CGSize) {
         guard let window = state.windows[id], state.isTiled(id) else { return }
         if tracker.element(for: id)?.isFullScreen == true {
             state.setFullscreen(id, true)
-        } else {
+        } else if !state.widenColumnRefusingCell(id, actualSize: size) {
             guard state.floatWindowRefusingCell(id, actualSize: size) else { return }
             let app = tracker.application(for: window.pid)?.localizedName ?? "窗口"
-            warnings.append("「\(app)」的最小尺寸放不进 BSP 格子，已改为浮动")
+            warnings.append("「\(app)」的最小尺寸放不进平铺格子，已改为浮动")
         }
         supervisor.invalidate(id)
         commit(.init(layoutChanged: true))
@@ -373,7 +376,8 @@ final class Coordinator: WindowTrackerDelegate {
         }
         for saved in recoverySnapshot.layouts {
             guard let ws = state.workspaces.first(where: { $0.index == saved.workspaceIndex }) else { continue }
-            state.restoreLayout(of: ws.id, mode: saved.layout, tree: saved.tree)
+            state.restoreLayout(of: ws.id, mode: saved.layout, tree: saved.tree, columns: saved.columns ?? ScrollColumns(),
+                                tilingLayout: saved.tilingLayout)
         }
         recoverySnapshot = RecoveryStore.Snapshot()
         commit(.none)
@@ -757,7 +761,9 @@ final class Coordinator: WindowTrackerDelegate {
                 visibleCards.insert(ws.id)
                 let frames = state.placedFrames(in: ws.id)
                 for id in ws.windowOrder {
-                    guard let window = state.windows[id], !window.isSuspended, let frame = frames[id] else { continue }
+                    // Scroll columns out of view are cut off by the card; nothing to capture.
+                    guard let window = state.windows[id], !window.isSuspended, let frame = frames[id],
+                          frame.intersects(available) else { continue }
                     sizes[id] = CGSize(width: min(max(frame.width * scale, 48), 720),
                                        height: min(max(frame.height * scale, 48), 720))
                 }

@@ -52,14 +52,14 @@ final class DemoContent: FrameSource {
         self.hub = hub
     }
 
-    /// Built-in configuration: "代码" and "资料" tile, "设计" uses free layout.
+    /// Built-in configuration: "代码" tiles, "设计" uses free layout, "资料" scrolls its columns.
     /// `--position top|left|right` previews the other sidebar positions.
     static func config() -> ConfigLoadResult {
         let args = CommandLine.arguments
         let position = args.firstIndex(of: "--position").flatMap { args.indices.contains($0 + 1) ? args[$0 + 1] : nil } ?? "left"
         let json = """
         {
-          "workspaces": [ { "name": "代码" }, { "name": "设计", "layout": "float" }, { "name": "资料" }, { "name": "聊天" }, {}, {}, {} ],
+          "workspaces": [ { "name": "代码" }, { "name": "设计", "layout": "float" }, { "name": "资料", "layout": "scroll" }, { "name": "聊天" }, {}, {}, {} ],
           "gaps": { "outer": 12, "inner": 8 },
           "sidebar": { "position": "\(position)" }
         }

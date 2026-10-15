@@ -23,10 +23,15 @@ public struct WindowID: Hashable, Comparable, Sendable, Codable, CustomStringCon
     }
 }
 
-/// How a workspace arranges its windows: binary space partitioning, or free placement.
+/// How a workspace arranges its windows: binary space partitioning, columns on a strip that
+/// scrolls sideways (like niri), or free placement.
 public enum LayoutMode: String, Codable, Sendable, CaseIterable {
     case bsp
+    case scroll
     case float
+
+    /// BSP and scroll tile their windows; free layout does not.
+    public var isTiling: Bool { self != .float }
 }
 
 public enum Direction: String, Sendable, CaseIterable {
@@ -74,8 +79,12 @@ public struct Workspace: Equatable, Sendable, Identifiable {
     /// Most recently focused first; also the stacking order used for previews.
     public internal(set) var windowOrder: [WindowID] = []
     public internal(set) var layout: LayoutMode = .bsp
-    /// Tiled windows of the workspace. Kept while in free layout so switching back restores it.
+    /// The tiling layout `toggle-layout` returns to from free layout.
+    public internal(set) var tilingLayout: LayoutMode = .bsp
+    /// Tiled windows of the workspace in BSP layout. Kept while in another layout so switching back restores it.
     public internal(set) var tree = BSPTree()
+    /// Tiled windows of the workspace in scroll layout, kept like `tree`.
+    public internal(set) var columns = ScrollColumns()
 
     public var label: String { name ?? String(index) }
 }
@@ -112,7 +121,7 @@ public struct ManagedWindow: Equatable, Sendable {
     public internal(set) var isAppHidden = false
     /// In native full screen, on a Space of its own.
     public internal(set) var isFullscreen = false
-    /// Floats above the tree of a BSP workspace (float rule, fixed size or `toggle-float`).
+    /// Floats above the tiled windows (float rule, fixed size or `toggle-float`).
     public internal(set) var isFloating = false
     /// False until `frame` is a position the user saw in free layout; leaving BSP then keeps the tiled position.
     public internal(set) var hasFloatFrame = false
@@ -136,7 +145,12 @@ public enum Command: Hashable, Sendable {
     case balance
     case rotate
     case toggleLayout
+    case setLayout(LayoutMode)
     case toggleFloat
+    /// Scroll layout: move the focused window into the neighbouring column, or out of its own.
+    case consumeOrExpel(Direction)
+    /// Scroll layout: next preset width of the focused column.
+    case cycleColumnWidth
 }
 
 /// What the platform layer has to do after a state change, besides re-applying visibility.
@@ -152,4 +166,21 @@ public struct Transition: Equatable, Sendable {
     }
 
     public static let none = Transition()
+}
+
+extension Workspace {
+    /// Whether the window is placed by the structure of the current layout.
+    func tiles(_ id: WindowID) -> Bool {
+        switch layout {
+        case .bsp: tree.contains(id)
+        case .scroll: columns.contains(id)
+        case .float: false
+        }
+    }
+
+    /// A workspace starting in free layout returns to the default tiling layout, else to BSP.
+    mutating func setInitialLayout(_ mode: LayoutMode, default defaultMode: LayoutMode) {
+        layout = mode
+        tilingLayout = mode.isTiling ? mode : defaultMode.isTiling ? defaultMode : .bsp
+    }
 }

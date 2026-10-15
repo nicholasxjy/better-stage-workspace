@@ -6,11 +6,14 @@ import Foundation
 ///
 /// All methods are pure state transitions. The platform layer reads `isVisible(_:)` and
 /// `placedFrame(of:)` to show or park windows and acts on the returned `Transition` for focus changes.
+/// In scroll layout the viewport follows focus: whatever gets focus is scrolled into view.
 public struct WorkspaceState: Sendable {
     /// How long focus notifications that contradict our own action are treated as echoes.
     public static let echoWindow: TimeInterval = 0.6
     /// Share of a split moved by one `resize` command.
     public static let resizeStep = 0.05
+    /// Share of the window area's width a scroll column grows or shrinks by with one `resize` command.
+    public static let columnWidthStep = 0.1
     /// Used for tree decisions of a workspace that has no display yet.
     static let fallbackArea = CGRect(x: 0, y: 0, width: 1600, height: 1000)
 
@@ -35,7 +38,7 @@ public struct WorkspaceState: Sendable {
     public init(config: ResolvedConfig, displays: [DisplayInfo]) {
         workspaces = config.workspaces.map {
             var ws = Workspace(id: $0.id, index: $0.index, name: $0.name, preferredDisplay: $0.preferredDisplay)
-            ws.layout = $0.layout ?? config.layout.defaultMode
+            ws.setInitialLayout($0.layout ?? config.layout.defaultMode, default: config.layout.defaultMode)
             return ws
         }
         appRules = config.appRules
@@ -75,9 +78,19 @@ public struct WorkspaceState: Sendable {
         activeWorkspace.values.contains(workspace)
     }
 
+    /// On screen: in an active workspace and not scrolled out of view.
     public func isVisible(_ window: WindowID) -> Bool {
-        guard let managed = windows[window] else { return false }
-        return isActive(managed.workspace)
+        guard let managed = windows[window], isActive(managed.workspace) else { return false }
+        return !isScrolledOut(window)
+    }
+
+    /// A scroll-layout window whose column is out of view, or partly in view but reaching onto
+    /// another display. It is parked like the windows of inactive workspaces.
+    public func isScrolledOut(_ id: WindowID) -> Bool {
+        guard let window = windows[id], let ws = workspace(window.workspace), ws.layout == .scroll,
+              let area = area(of: ws.id), let frame = tiledFrames(in: ws.id)[id] else { return false }
+        guard area.intersection(frame).width > 1 else { return true }
+        return displays.contains { $0.id != ws.display && $0.frame.intersects(frame) }
     }
 
     public func displayOf(workspace id: WorkspaceID) -> DisplayInfo? {
@@ -129,22 +142,27 @@ public struct WorkspaceState: Sendable {
         var result: Set<WindowID> = []
         for (display, active) in activeWorkspace {
             guard let ws = workspace(active) else { continue }
-            let shown = ws.windowOrder.filter { windows[$0]?.isSuspended == false }
+            let shown = ws.windowOrder.filter { windows[$0]?.isSuspended == false && isVisible($0) }
             let keep = display == focusedDisplay ? focusedPID : shown.first.flatMap { windows[$0]?.pid }
             result.formUnion(shown.filter { windows[$0]?.pid != keep })
         }
         return result
     }
 
-    /// True for windows placed by their workspace's BSP tree.
+    /// True for windows placed by their workspace's BSP tree or scroll columns.
     public func isTiled(_ id: WindowID) -> Bool {
         guard let window = windows[id], let ws = workspace(window.workspace) else { return false }
-        return ws.layout == .bsp && ws.tree.contains(id)
+        return ws.tiles(id)
     }
 
     private func tiledFrames(in id: WorkspaceID) -> [WindowID: CGRect] {
-        guard let ws = workspace(id), ws.layout == .bsp, let area = area(of: id) else { return [:] }
-        return ws.tree.frames(in: area, gap: CGFloat(layout.innerGap))
+        guard let ws = workspace(id), let area = area(of: id) else { return [:] }
+        let gap = CGFloat(layout.innerGap)
+        switch ws.layout {
+        case .bsp: return ws.tree.frames(in: area, gap: gap)
+        case .scroll: return ws.columns.frames(in: area, gap: gap)
+        case .float: return [:]
+        }
     }
 
     private var operationWorkspace: WorkspaceID? {
@@ -191,11 +209,14 @@ public struct WorkspaceState: Sendable {
         case .moveWorkspaceToNextDisplay: return moveActiveWorkspaceToNextDisplay(now: now)
         case .focus(let direction): return focus(direction)
         case .swap(let direction): return swapFocused(direction)
-        case .resize(let step): return adjustFocusedSplit(by: step == .grow ? Self.resizeStep : -Self.resizeStep)
+        case .resize(let step): return resizeFocused(step)
         case .balance: return balance()
         case .rotate: return rotateFocused()
         case .toggleLayout: return toggleLayout()
+        case .setLayout(let mode): return setLayout(mode)
         case .toggleFloat: return toggleFloat()
+        case .consumeOrExpel(let direction): return consumeOrExpelFocused(direction)
+        case .cycleColumnWidth: return cycleFocusedColumnWidth()
         }
     }
 
@@ -212,7 +233,8 @@ public struct WorkspaceState: Sendable {
         focusedDisplay = d
         let target = ws.windowOrder.first { windows[$0]?.isSuspended == false }
         if let target { focusedWindow = target }
-        return Transition(layoutChanged: changed, focusWindow: target, focusDisplay: d)
+        let scrolled = reveal(target)
+        return Transition(layoutChanged: changed || scrolled, focusWindow: target, focusDisplay: d)
     }
 
     private mutating func switchRelative(by offset: Int, now: Date) -> Transition {
@@ -241,9 +263,11 @@ public struct WorkspaceState: Sendable {
             windows[id]?.frame = FrameMath.remap(window.frame, from: from, to: to)
         }
         echoUntil[id] = now.addingTimeInterval(Self.echoWindow)
+        reveal(id)
 
         let next = workspace(source)?.windowOrder.first { windows[$0]?.isSuspended == false }
         focusedWindow = next
+        reveal(next)
         return Transition(layoutChanged: true, focusWindow: next, focusDisplay: sourceDisplay)
     }
 
@@ -299,6 +323,7 @@ public struct WorkspaceState: Sendable {
         let route = descriptor.bundleID.flatMap { appRules[$0] }.flatMap { workspace($0.workspace) != nil ? $0 : nil }
         guard let target = route?.workspace ?? operationWorkspace else { return .none }
         insert(descriptor, into: target, atFront: true, floating: shouldFloat(descriptor))
+        reveal(descriptor.id)
 
         guard !isActive(target) else { return Transition(layoutChanged: isTiled(descriptor.id)) }
         if route?.follow == true {
@@ -341,7 +366,7 @@ public struct WorkspaceState: Sendable {
             ? workspace(window.workspace)?.windowOrder.first { windows[$0]?.isSuspended == false }
             : nil
         focusedWindow = next
-        return Transition(layoutChanged: false, focusWindow: next)
+        return Transition(layoutChanged: reveal(next), focusWindow: next)
     }
 
     /// Focus notification from the system (click, Dock, ⌘Tab, app-internal changes).
@@ -359,7 +384,9 @@ public struct WorkspaceState: Sendable {
         focusedDisplay = d
         removeFromOrder(id, in: ws.id)
         insertInOrder(id, in: ws.id, atFront: true)
-        guard !active else { return Transition(layoutChanged: false, focusDisplay: d) }
+        // Focus on a window scrolled out of view (⌘Tab, a click on its visible part) brings it in.
+        let scrolled = reveal(id)
+        guard !active else { return Transition(layoutChanged: scrolled, focusDisplay: d) }
         previousWorkspace[d] = activeWorkspace[d]
         activeWorkspace[d] = ws.id
         return Transition(layoutChanged: true, focusWindow: id, focusDisplay: d)
@@ -413,31 +440,44 @@ public struct WorkspaceState: Sendable {
 
     // MARK: Layout
 
-    /// Switches the operation display's active workspace between BSP and free layout.
-    /// Windows that never had a free position keep their tiled one; going back to BSP reuses the tree.
+    /// Switches the operation display's active workspace between free layout and the tiling
+    /// layout it last used.
     public mutating func toggleLayout() -> Transition {
-        guard let id = operationWorkspace, let ws = workspace(id) else { return .none }
-        switch ws.layout {
-        case .bsp:
+        guard let ws = operationWorkspace.flatMap(workspace) else { return .none }
+        return setLayout(ws.layout == .float ? ws.tilingLayout : .float)
+    }
+
+    /// Switches the operation display's active workspace to a layout. Windows that never had a
+    /// free position keep their tiled one in free layout; a tiling layout reuses its tree or
+    /// columns and adds the other windows in on-screen order, left to right.
+    public mutating func setLayout(_ mode: LayoutMode) -> Transition {
+        guard let id = operationWorkspace, let ws = workspace(id), ws.layout != mode else { return .none }
+        let placed = placedFrames(in: id)
+        if mode == .float {
+            let area = area(of: id)
             for (window, frame) in tiledFrames(in: id) where windows[window]?.hasFloatFrame == false {
-                windows[window]?.frame = frame
+                // Columns scrolled out of view come back inside the window area.
+                windows[window]?.frame = area.map { FrameMath.clamp(frame, to: $0) } ?? frame
                 windows[window]?.hasFloatFrame = true
             }
-            modify(id) { $0.layout = .float }
-        case .float:
-            modify(id) { $0.layout = .bsp }
-            rebuildTree(of: id)
         }
+        modify(id) {
+            $0.layout = mode
+            if mode.isTiling { $0.tilingLayout = mode }
+        }
+        rebuildTiling(of: id, order: placed)
+        if let focused = focusedWindow, windows[focused]?.workspace == id { reveal(focused) }
         return Transition(layoutChanged: true)
     }
 
-    /// Floats the focused window above the tree, centred on its cell, or tiles it again.
+    /// Floats the focused window above the tiled ones, centred on its cell, or tiles it again.
     public mutating func toggleFloat() -> Transition {
         guard let id = focusedWindow, let window = windows[id], isActive(window.workspace),
-              let ws = workspace(window.workspace), ws.layout == .bsp else { return .none }
+              let ws = workspace(window.workspace), ws.layout.isTiling else { return .none }
         if window.isFloating {
             windows[id]?.isFloating = false
             tile(id)
+            reveal(id)
         } else {
             guard let cell = tiledFrames(in: ws.id)[id], let area = area(of: ws.id) else { return .none }
             let size = CGSize(width: max(cell.width * 0.8, area.width * 0.4), height: max(cell.height * 0.8, area.height * 0.45))
@@ -454,6 +494,22 @@ public struct WorkspaceState: Sendable {
         return true
     }
 
+    /// The app refused the cell of a scroll column only for being too narrow: the column widens
+    /// to the window's width, if that fits the window area.
+    public mutating func widenColumnRefusingCell(_ id: WindowID, actualSize: CGSize) -> Bool {
+        guard let window = windows[id], let ws = workspace(window.workspace), ws.layout == .scroll,
+              let cell = tiledFrames(in: ws.id)[id], let area = area(of: ws.id),
+              actualSize.height <= cell.height + PlacementCheck.tolerance,
+              actualSize.width <= area.width else { return false }
+        let gap = CGFloat(layout.innerGap)
+        var widened = false
+        modify(ws.id) {
+            widened = $0.columns.setWidth(of: id, to: Double((actualSize.width + gap) / (area.width + gap)))
+            $0.columns.reveal(id)
+        }
+        return widened
+    }
+
     private mutating func float(_ id: WindowID, centeredOn cell: CGRect, size: CGSize, in area: CGRect) {
         guard let window = windows[id] else { return }
         untile(id, from: window.workspace)
@@ -463,49 +519,108 @@ public struct WorkspaceState: Sendable {
                                                     width: size.width, height: size.height), to: area)
     }
 
-    /// Moves keyboard focus to the nearest window in a direction, in either layout.
+    /// Moves keyboard focus to the nearest window in a direction, in any layout. In scroll layout
+    /// a tiled window moves along its columns, scrolling the next one into view.
     public mutating func focus(_ direction: Direction) -> Transition {
         guard let wsID = operationWorkspace, let ws = workspace(wsID) else { return .none }
-        let frames = placedFrames(in: wsID).filter { windows[$0.key]?.isSuspended == false }
         let target: WindowID?
-        if let current = focusedWindow, frames[current] != nil {
-            target = FrameMath.neighbor(of: current, in: frames, toward: direction, recentFirst: ws.windowOrder)
+        if ws.layout == .scroll, let current = focusedWindow, ws.columns.contains(current) {
+            target = ws.columns.neighbor(of: current, toward: direction, recentFirst: ws.windowOrder)
         } else {
-            target = ws.windowOrder.first { frames[$0] != nil }
+            let frames = placedFrames(in: wsID).filter { windows[$0.key]?.isSuspended == false }
+            if let current = focusedWindow, frames[current] != nil {
+                target = FrameMath.neighbor(of: current, in: frames, toward: direction, recentFirst: ws.windowOrder)
+            } else {
+                target = ws.windowOrder.first { frames[$0] != nil }
+            }
         }
         guard let target else { return .none }
         focusedWindow = target
         removeFromOrder(target, in: wsID)
         insertInOrder(target, in: wsID, atFront: true)
-        return Transition(focusWindow: target, focusDisplay: ws.display)
+        return Transition(layoutChanged: reveal(target), focusWindow: target, focusDisplay: ws.display)
     }
 
+    /// BSP: swaps with the neighbour in that direction. Scroll: left and right move the column,
+    /// up and down move the window inside its column.
     private mutating func swapFocused(_ direction: Direction) -> Transition {
-        guard let (id, wsID) = focusedTiled,
-              let other = FrameMath.neighbor(of: id, in: tiledFrames(in: wsID), toward: direction,
-                                             recentFirst: workspace(wsID)?.windowOrder ?? []) else { return .none }
-        modify(wsID) { $0.tree.swap(id, other) }
-        return Transition(layoutChanged: true)
+        guard let (id, wsID) = focusedTiled, let ws = workspace(wsID) else { return .none }
+        var changed = false
+        switch ws.layout {
+        case .scroll:
+            let step = direction == .left || direction == .up ? -1 : 1
+            modify(wsID) {
+                changed = direction == .left || direction == .right
+                    ? $0.columns.moveColumn(of: id, by: step)
+                    : $0.columns.moveInColumn(id, by: step)
+                $0.columns.reveal(id)
+            }
+        case .bsp:
+            guard let other = FrameMath.neighbor(of: id, in: tiledFrames(in: wsID), toward: direction,
+                                                 recentFirst: ws.windowOrder) else { return .none }
+            modify(wsID) { $0.tree.swap(id, other) }
+            changed = true
+        case .float:
+            break
+        }
+        return changed ? Transition(layoutChanged: true) : .none
     }
 
-    private mutating func adjustFocusedSplit(by delta: Double) -> Transition {
-        guard let (id, wsID) = focusedTiled else { return .none }
+    /// BSP: moves the focused window's split. Scroll: widens or narrows its column.
+    private mutating func resizeFocused(_ step: ResizeStep) -> Transition {
+        guard let (id, wsID) = focusedTiled, let ws = workspace(wsID) else { return .none }
+        let sign = step == .grow ? 1.0 : -1.0
         var changed = false
-        modify(wsID) { changed = $0.tree.adjustRatio(of: id, by: delta) }
+        modify(wsID) {
+            switch ws.layout {
+            case .scroll:
+                changed = $0.columns.adjustWidth(of: id, by: sign * Self.columnWidthStep)
+                $0.columns.reveal(id)
+            case .bsp: changed = $0.tree.adjustRatio(of: id, by: sign * Self.resizeStep)
+            case .float: break
+            }
+        }
         return changed ? Transition(layoutChanged: true) : .none
     }
 
     private mutating func rotateFocused() -> Transition {
-        guard let (id, wsID) = focusedTiled else { return .none }
+        guard let (id, wsID) = focusedTiled, workspace(wsID)?.layout == .bsp else { return .none }
         var changed = false
         modify(wsID) { changed = $0.tree.rotate(around: id) }
         return changed ? Transition(layoutChanged: true) : .none
     }
 
+    /// BSP: equal splits. Scroll: every column back to the default width.
     private mutating func balance() -> Transition {
-        guard let id = operationWorkspace, let ws = workspace(id), ws.layout == .bsp, !ws.tree.isEmpty else { return .none }
-        modify(id) { $0.tree.balance() }
+        guard let id = operationWorkspace, let ws = workspace(id) else { return .none }
+        switch ws.layout {
+        case .bsp where !ws.tree.isEmpty: modify(id) { $0.tree.balance() }
+        case .scroll where !ws.columns.isEmpty: modify(id) { $0.columns.balance() }
+        default: return .none
+        }
+        reveal(focusedWindow)
         return Transition(layoutChanged: true)
+    }
+
+    private mutating func consumeOrExpelFocused(_ direction: Direction) -> Transition {
+        guard let (id, wsID) = focusedTiled, workspace(wsID)?.layout == .scroll,
+              direction == .left || direction == .right else { return .none }
+        var changed = false
+        modify(wsID) {
+            changed = $0.columns.consumeOrExpel(id, toward: direction == .left ? -1 : 1)
+            $0.columns.reveal(id)
+        }
+        return changed ? Transition(layoutChanged: true) : .none
+    }
+
+    private mutating func cycleFocusedColumnWidth() -> Transition {
+        guard let (id, wsID) = focusedTiled, workspace(wsID)?.layout == .scroll else { return .none }
+        var changed = false
+        modify(wsID) {
+            changed = $0.columns.cycleWidth(of: id)
+            $0.columns.reveal(id)
+        }
+        return changed ? Transition(layoutChanged: true) : .none
     }
 
     public enum TiledDrop: Equatable, Sendable {
@@ -518,8 +633,12 @@ public struct WorkspaceState: Sendable {
     public mutating func dropTiledWindow(_ id: WindowID, at point: CGPoint) -> TiledDrop {
         guard let window = windows[id], isTiled(id) else { return .snappedBack }
         let frames = tiledFrames(in: window.workspace)
-        if let other = frames.keys.sorted().first(where: { $0 != id && frames[$0]!.contains(point) }) {
-            modify(window.workspace) { $0.tree.swap(id, other) }
+        // Columns scrolled out of view are not under the pointer, whatever their frame.
+        if let other = frames.keys.sorted().first(where: { $0 != id && isVisible($0) && frames[$0]!.contains(point) }) {
+            modify(window.workspace) {
+                $0.tree.swap(id, other)
+                $0.columns.swap(id, other)
+            }
             return .swapped(with: other)
         }
         let home = workspace(window.workspace)?.display
@@ -533,36 +652,50 @@ public struct WorkspaceState: Sendable {
         return .snappedBack
     }
 
-    /// The user dragged an edge of a tiled window; the matching split lines follow it.
+    /// The user dragged an edge of a tiled window; the matching split lines or column width follow it.
     public mutating func resizeTiledWindow(_ id: WindowID, to frame: CGRect) -> Bool {
-        guard let window = windows[id], isTiled(id), let area = area(of: window.workspace) else { return false }
-        let gap = CGFloat(layout.innerGap)
-        var changed = false
-        modify(window.workspace) { changed = $0.tree.resize(id, to: frame, in: area, gap: gap) }
-        return changed
+        guard let window = windows[id], let current = tiledFrames(in: window.workspace)[id] else { return false }
+        return resizeTiledWindow(id, to: frame, edges: FrameMath.movedEdges(from: current, to: frame, tolerance: 1))
     }
 
     /// The user is dragging these edges of a tiled window; only their split lines follow, so an
-    /// edge the window never quite filled (character grid) does not move its neighbours.
+    /// edge the window never quite filled (character grid) does not move its neighbours. In scroll
+    /// layout the column takes the window's width and the dragged side moves.
     public mutating func resizeTiledWindow(_ id: WindowID, to frame: CGRect, edges: Set<Direction>) -> Bool {
-        guard let window = windows[id], isTiled(id), let area = area(of: window.workspace) else { return false }
+        guard let window = windows[id], let ws = workspace(window.workspace), ws.tiles(id),
+              let area = area(of: window.workspace) else { return false }
         let gap = CGFloat(layout.innerGap)
         var changed = false
-        modify(window.workspace) { changed = $0.tree.resize(id, edges: edges, to: frame, in: area, gap: gap) }
+        modify(window.workspace) {
+            switch ws.layout {
+            case .scroll:
+                guard edges.contains(.left) || edges.contains(.right) else { return }
+                changed = $0.columns.setWidth(of: id, to: Double((frame.width + gap) / (area.width + gap)),
+                                              keepingRightEdge: edges.contains(.left) && !edges.contains(.right))
+            case .bsp:
+                changed = $0.tree.resize(id, edges: edges, to: frame, in: area, gap: gap)
+            case .float:
+                break
+            }
+        }
         return changed
     }
 
-    /// Applies a saved layout. Leaves for windows that are gone or elsewhere are dropped and tiling
-    /// windows missing from the tree are inserted.
-    public mutating func restoreLayout(of id: WorkspaceID, mode: LayoutMode, tree: BSPTree) {
+    /// Applies a saved layout. Windows that are gone or elsewhere are dropped from the tree and
+    /// columns, and tiling windows missing from them are added.
+    public mutating func restoreLayout(of id: WorkspaceID, mode: LayoutMode, tree: BSPTree,
+                                       columns: ScrollColumns = ScrollColumns(), tilingLayout: LayoutMode? = nil) {
         guard let ws = workspace(id) else { return }
         let members = Set(ws.windowOrder.filter(wantsTile))
         modify(id) {
             $0.layout = mode
+            if let tiling = tilingLayout ?? (mode.isTiling ? mode : nil), tiling.isTiling { $0.tilingLayout = tiling }
             $0.tree = tree
             $0.tree.prune(keeping: members)
+            $0.columns = columns
+            $0.columns.prune(keeping: members)
         }
-        if mode == .bsp { rebuildTree(of: id) }
+        rebuildTiling(of: id)
     }
 
     // MARK: Displays
@@ -616,7 +749,7 @@ public struct WorkspaceState: Sendable {
                 var ws = Workspace(id: WorkspaceID((workspaces.map(\.id.rawValue).max() ?? 0) + 1),
                                    index: index, name: nil, preferredDisplay: nil)
                 ws.display = d
-                ws.layout = layout.defaultMode
+                ws.setInitialLayout(layout.defaultMode, default: layout.defaultMode)
                 workspaces.append(ws)
             }
         }
@@ -669,57 +802,80 @@ public struct WorkspaceState: Sendable {
         tile(descriptor.id)
     }
 
-    // MARK: Tree helpers
+    // MARK: Tiling helpers
 
     private mutating func modify(_ id: WorkspaceID, _ body: (inout Workspace) -> Void) {
         guard let i = workspaces.firstIndex(where: { $0.id == id }) else { return }
         body(&workspaces[i])
     }
 
-    /// Whether the window belongs in a BSP tree right now.
+    /// Whether the window belongs in a BSP tree or scroll columns right now.
     private func wantsTile(_ id: WindowID) -> Bool {
         guard let window = windows[id] else { return false }
         return !window.isFloating && !window.isSuspended
     }
 
-    /// Puts the window into its tree or takes it out, after one of the reasons changed.
+    /// Puts the window into its tree or columns or takes it out, after one of the reasons changed.
     private mutating func retile(_ id: WindowID) {
         guard let window = windows[id] else { return }
         if wantsTile(id) { tile(id) } else { untile(id, from: window.workspace) }
     }
 
-    /// Adds the window to its BSP workspace's tree, splitting the most recently focused tiled window.
+    /// Adds the window to its tiling workspace next to the most recently focused tiled window:
+    /// splitting its BSP cell, or in a new column right of its column.
     private mutating func tile(_ id: WindowID) {
-        guard wantsTile(id), let window = windows[id], let ws = workspace(window.workspace), ws.layout == .bsp,
-              !ws.tree.contains(id) else { return }
-        insertIntoTree(id, in: ws.id, splitting: ws.windowOrder.first { $0 != id && ws.tree.contains($0) })
+        guard wantsTile(id), let window = windows[id], let ws = workspace(window.workspace), ws.layout.isTiling,
+              !ws.tiles(id) else { return }
+        insertTiled(id, in: ws.id, nextTo: ws.windowOrder.first { $0 != id && ws.tiles($0) })
     }
 
+    /// Out of both the tree and the columns, whichever the workspace uses now.
     private mutating func untile(_ id: WindowID, from workspace: WorkspaceID) {
-        modify(workspace) { $0.tree.remove(id) }
+        modify(workspace) {
+            $0.tree.remove(id)
+            $0.columns.remove(id)
+        }
     }
 
-    private mutating func insertIntoTree(_ id: WindowID, in workspace: WorkspaceID, splitting target: WindowID?) {
+    private mutating func insertTiled(_ id: WindowID, in workspace: WorkspaceID, nextTo target: WindowID?) {
         let area = self.area(of: workspace) ?? Self.fallbackArea
         let gap = CGFloat(layout.innerGap)
-        modify(workspace) { $0.tree.insert(id, splitting: target, in: area, gap: gap) }
+        modify(workspace) {
+            switch $0.layout {
+            case .bsp: $0.tree.insert(id, splitting: target, in: area, gap: gap)
+            case .scroll: $0.columns.insert(id, after: target)
+            case .float: break
+            }
+        }
     }
 
-    /// Keeps the tree for windows that still tile, then adds the others left to right, top to bottom.
-    private mutating func rebuildTree(of id: WorkspaceID) {
-        guard let ws = workspace(id) else { return }
+    /// Keeps the tree or columns of the current layout for windows that still tile, then adds the
+    /// others left to right, top to bottom by `order` (their free frames by default).
+    private mutating func rebuildTiling(of id: WorkspaceID, order: [WindowID: CGRect] = [:]) {
+        guard let ws = workspace(id), ws.layout.isTiling else { return }
         let eligible = ws.windowOrder.filter(wantsTile)
-        modify(id) { $0.tree.prune(keeping: Set(eligible)) }
-        let present = Set(workspace(id)?.tree.windows ?? [])
-        let missing = eligible.filter { !present.contains($0) }.sorted { a, b in
-            let fa = windows[a]?.frame ?? .zero, fb = windows[b]?.frame ?? .zero
+        modify(id) {
+            $0.tree.prune(keeping: Set(eligible))
+            $0.columns.prune(keeping: Set(eligible))
+        }
+        let missing = eligible.filter { workspace(id)?.tiles($0) == false }.sorted { a, b in
+            let fa = order[a] ?? windows[a]?.frame ?? .zero, fb = order[b] ?? windows[b]?.frame ?? .zero
             return (fa.minX, fa.minY, a.rawValue) < (fb.minX, fb.minY, b.rawValue)
         }
         var previous: WindowID?
         for window in missing {
-            insertIntoTree(window, in: id, splitting: previous)
+            insertTiled(window, in: id, nextTo: previous)
             previous = window
         }
+    }
+
+    /// Scrolls the window's workspace so its column is in view; true when the viewport moved.
+    @discardableResult
+    private mutating func reveal(_ id: WindowID?) -> Bool {
+        guard let id, let window = windows[id], workspace(window.workspace)?.layout == .scroll else { return false }
+        var moved = false
+        modify(window.workspace) { moved = $0.columns.reveal(id) }
+        return moved
     }
 
     private mutating func insertInOrder(_ window: WindowID, in id: WorkspaceID, atFront: Bool) {
