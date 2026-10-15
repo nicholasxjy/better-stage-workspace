@@ -153,7 +153,26 @@ struct WorkspaceCardView: View {
 
     private var accessibilityText: String {
         let title = card.name ?? "工作区 \(card.index)"
-        return "\(title)，\(LayoutBadge.name(card.layout))，\(windowCountText)\(isActive ? "，当前" : "")"
+        return "\(title)，\(card.layout.title)，\(windowCountText)\(isActive ? "，当前" : "")"
+    }
+}
+
+extension LayoutMode {
+    /// Name shown in the sidebar and the menu bar.
+    var title: String {
+        switch self {
+        case .bsp: "BSP"
+        case .stack: "层叠"
+        case .float: "浮动"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .bsp: "rectangle.split.2x1"
+        case .stack: "rectangle.stack"
+        case .float: "square.on.square"
+        }
     }
 }
 
@@ -161,13 +180,11 @@ struct WorkspaceCardView: View {
 private struct LayoutBadge: View {
     let layout: LayoutMode
 
-    static func name(_ layout: LayoutMode) -> String { layout == .bsp ? "BSP" : "浮动" }
-
     var body: some View {
         HStack(spacing: 3) {
-            Image(systemName: layout == .bsp ? "rectangle.split.2x1" : "square.on.square")
+            Image(systemName: layout.symbolName)
                 .font(.system(size: 9.5, weight: .semibold))
-            Text(Self.name(layout))
+            Text(layout.title)
                 .font(.system(size: 10.5, weight: .medium))
         }
         .foregroundStyle(.secondary)

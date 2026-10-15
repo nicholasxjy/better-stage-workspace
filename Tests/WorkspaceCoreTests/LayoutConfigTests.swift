@@ -30,7 +30,7 @@ struct LayoutConfigTests {
 
     @Test func gapsAreClampedAndUnknownLayoutsWarn() throws {
         let result = try resolve("""
-        { "layout": { "default": "grid" }, "workspaces": [ { "layout": "stack" } ], "gaps": { "outer": -5, "inner": 500 } }
+        { "layout": { "default": "grid" }, "workspaces": [ { "layout": "tabs" } ], "gaps": { "outer": -5, "inner": 500 } }
         """)
         #expect(result.config.layout == LayoutSettings(defaultMode: .bsp, innerGap: 64))
         #expect(result.config.strip.gap == 0)
@@ -147,7 +147,7 @@ struct LayoutConfigTests {
     @Test(arguments: [
         ("focus up", Command.focus(.up)), ("swap left", .swap(.left)), ("resize grow", .resize(.grow)),
         ("resize shrink", .resize(.shrink)), ("balance", .balance), ("rotate", .rotate),
-        ("toggle-layout", .toggleLayout), ("toggle-float", .toggleFloat),
+        ("toggle-layout", .toggleLayout), ("toggle-float", .toggleFloat), ("layout stack", .setLayout(.stack)),
     ])
     func tilingCommandsParse(text: String, expected: Command) throws {
         let result = try resolve(#"{ "hotkeys": { "cmd+alt+k": "\#(text)" } }"#)
@@ -156,8 +156,17 @@ struct LayoutConfigTests {
     }
 
     @Test func badTilingArgumentsWarn() throws {
-        let result = try resolve(#"{ "hotkeys": { "cmd+alt+k": "focus sideways", "cmd+alt+j": "resize huge" } }"#)
-        #expect(result.warnings.count == 2)
+        let result = try resolve(#"{ "hotkeys": { "cmd+alt+k": "focus sideways", "cmd+alt+j": "resize huge", "cmd+alt+l": "layout grid" } }"#)
+        #expect(result.warnings.count == 3)
+    }
+
+    @Test func stackIsALayout() throws {
+        let result = try resolve(#"{ "layout": { "default": "stack" }, "workspaces": [ { "layout": "float" } ] }"#)
+        #expect(result.warnings.isEmpty)
+        #expect(result.config.layout.defaultMode == .stack)
+        let state = WorkspaceState(config: result.config, displays: [Fixtures.laptop])
+        // toggle-layout leaves free layout for the default tiling layout.
+        #expect(state.workspaces[0].tilingLayout == .stack)
     }
 }
 

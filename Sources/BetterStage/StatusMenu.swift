@@ -33,8 +33,8 @@ final class StatusMenu: NSObject, NSMenuDelegate {
             button.title = ""
             return
         }
-        let symbol = ws.layout == .bsp ? "rectangle.split.2x1" : "square.on.square"
-        let title = " \(ws.label) · \(ws.layout == .bsp ? "BSP" : "浮动")"
+        let symbol = ws.layout.symbolName
+        let title = " \(ws.label) · \(ws.layout.title)"
         guard shownTitle?.symbol != symbol || shownTitle?.title != title else { return }
         shownTitle = (symbol, title)
         button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
@@ -61,11 +61,16 @@ final class StatusMenu: NSObject, NSMenuDelegate {
 
         menu.addItem(.separator())
         if let ws = state.operationDisplay.flatMap({ state.activeWorkspace[$0] }).flatMap(state.workspace) {
-            let toggle = action(ws.layout == .bsp ? "当前工作区改用浮动布局" : "当前工作区改用 BSP 平铺") { [weak coordinator] in
-                coordinator?.perform(.toggleLayout)
+            let layout = NSMenuItem(title: "当前工作区布局", action: nil, keyEquivalent: "")
+            let layouts = NSMenu()
+            for (mode, title) in [(LayoutMode.bsp, "BSP 平铺"), (.stack, "层叠"), (.float, "浮动")] {
+                let choice = action(title) { [weak coordinator] in coordinator?.perform(.setLayout(mode)) }
+                choice.state = ws.layout == mode ? .on : .off
+                if let combo = shortcuts[.setLayout(mode)] { choice.toolTip = combo.description }
+                layouts.addItem(choice)
             }
-            if let combo = shortcuts[.toggleLayout] { toggle.toolTip = combo.description }
-            menu.addItem(toggle)
+            layout.submenu = layouts
+            menu.addItem(layout)
         }
         let live = action("实时预览") { [weak coordinator] in
             guard let coordinator else { return }

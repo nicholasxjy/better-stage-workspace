@@ -6,7 +6,7 @@ public struct ConfigFile: Codable, Sendable {
         public var name: String?
         /// "main", "secondary", a 1-based left-to-right position, or part of the display name.
         public var display: String?
-        /// "bsp" or "float"; falls back to `layout.default`.
+        /// "bsp", "stack" or "float"; falls back to `layout.default`.
         public var layout: String?
     }
 
@@ -83,7 +83,7 @@ public struct AppRoute: Equatable, Sendable {
     }
 }
 
-/// Windows matching a float rule never join the BSP tree.
+/// Windows matching a float rule are never tiled.
 public struct FloatRule: Equatable, Sendable {
     public var bundleID: String
     public var titleContains: String?
@@ -203,7 +203,7 @@ public enum ConfigLoader {
         func layoutMode(_ text: String?, context: String) -> LayoutMode? {
             guard let text else { return nil }
             if let mode = LayoutMode(rawValue: text.trimmingCharacters(in: .whitespaces).lowercased()) { return mode }
-            warnings.append("\(context)的布局“\(text)”无法识别，可选 bsp 或 float")
+            warnings.append("\(context)的布局“\(text)”无法识别，可选 bsp、stack 或 float")
             return nil
         }
 
@@ -372,6 +372,11 @@ public enum ConfigLoader {
         case "balance": return .success(.balance)
         case "rotate": return .success(.rotate)
         case "toggle-layout": return .success(.toggleLayout)
+        case "layout":
+            guard let argument, let mode = LayoutMode(rawValue: argument.lowercased()) else {
+                return .failure(CommandError(message: "“layout”需要 bsp、stack 或 float"))
+            }
+            return .success(.setLayout(mode))
         case "toggle-float": return .success(.toggleFloat)
         default: return .failure(CommandError(message: "未知命令“\(text)”"))
         }

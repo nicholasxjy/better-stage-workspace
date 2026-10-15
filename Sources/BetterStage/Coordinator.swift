@@ -12,9 +12,9 @@ protocol FrameSource: AnyObject {
 extension WindowCaptureService: FrameSource {}
 
 /// Glue between the pure workspace model and the system: window events in, window placement,
-/// focus, previews and strips out. Tiled windows are placed by their workspace's BSP tree and
-/// kept there by the placement supervisor; the user's drags and edge resizes on them are
-/// translated back into tree operations.
+/// focus, previews and strips out. Tiled windows are placed by their workspace's BSP tree or
+/// stack and kept there by the placement supervisor; the user's drags and edge resizes on them
+/// are translated back into tree operations.
 @MainActor
 final class Coordinator: WindowTrackerDelegate {
     private(set) var state: WorkspaceState
@@ -30,6 +30,10 @@ final class Coordinator: WindowTrackerDelegate {
     private let dimmer = Dimmer()
     private let recovery = RecoveryStore.standard
     private var strips: [DisplayID: StripController] = [:]
+    /// Per display, the edges of the cards behind the front window of a stack.
+    private var bands: [DisplayID: StackBandController] = [:]
+    /// Titles of cards behind the front window, read once as they go behind it.
+    private var cardTitles: [WindowID: String] = [:]
     private var pendingFrames: [WindowID: DispatchWorkItem] = [:]
     /// Free windows the user moved or resized: their frame changed while the pointer held them.
     private var userTouched: Set<WindowID> = []
@@ -179,6 +183,7 @@ final class Coordinator: WindowTrackerDelegate {
         mouseMonitor = nil
         configWatcher?.stop()
         dimmer.removeAll()
+        bands.values.forEach { $0.hide() }
         restoreAllWindows()
         frames.stopAll()
         tracker.stop()
@@ -189,8 +194,8 @@ final class Coordinator: WindowTrackerDelegate {
         let loaded = ConfigStore.load()
         warnings = loaded.warnings
         config = loaded.config
-        // Rebuild membership by workspace index so windows stay where they are; existing layouts
-        // and trees are kept, new gaps and defaults apply to them from now on.
+        // Rebuild membership by workspace index so windows stay where they are; existing layouts,
+        // trees and stacks are kept, new gaps and defaults apply to them from now on.
         let old = state
         var fresh = WorkspaceState(config: loaded.config, displays: Displays.current())
         for ws in old.workspaces {
@@ -204,7 +209,9 @@ final class Coordinator: WindowTrackerDelegate {
                 fresh.setFullscreen(id, window.isFullscreen)
                 if window.isAppHidden { fresh.setAppHidden(pid: window.pid, true) }
             }
-            if let hint { fresh.restoreLayout(of: hint, mode: ws.layout, tree: ws.tree) }
+            if let hint {
+                fresh.restoreLayout(of: hint, mode: ws.layout, tree: ws.tree, stack: ws.stack, tilingLayout: ws.tilingLayout)
+            }
         }
         for (display, active) in old.activeWorkspace {
             guard let index = old.workspace(active)?.index,
@@ -340,7 +347,7 @@ final class Coordinator: WindowTrackerDelegate {
         } else {
             guard state.floatWindowRefusingCell(id, actualSize: size) else { return }
             let app = tracker.application(for: window.pid)?.localizedName ?? "窗口"
-            warnings.append("「\(app)」的最小尺寸放不进 BSP 格子，已改为浮动")
+            warnings.append("「\(app)」的最小尺寸放不进平铺格子，已改为浮动")
         }
         supervisor.invalidate(id)
         commit(.init(layoutChanged: true))
@@ -373,7 +380,8 @@ final class Coordinator: WindowTrackerDelegate {
         }
         for saved in recoverySnapshot.layouts {
             guard let ws = state.workspaces.first(where: { $0.index == saved.workspaceIndex }) else { continue }
-            state.restoreLayout(of: ws.id, mode: saved.layout, tree: saved.tree)
+            state.restoreLayout(of: ws.id, mode: saved.layout, tree: saved.tree, stack: saved.stack ?? WindowStack(),
+                                tilingLayout: saved.tilingLayout)
         }
         recoverySnapshot = RecoveryStore.Snapshot()
         commit(.none)
@@ -396,6 +404,7 @@ final class Coordinator: WindowTrackerDelegate {
         }
         pendingFrames.removeValue(forKey: id)?.cancel()
         hub.forget(id)
+        cardTitles[id] = nil
         outdatedPreviews.remove(id)
         let pid = state.windows[id]?.pid
         commit(state.removeWindow(id, now: Date()))
@@ -652,6 +661,10 @@ final class Coordinator: WindowTrackerDelegate {
             strip.close()
             strips[display] = nil
         }
+        for (display, band) in bands where state.display(display) == nil {
+            band.hide()
+            bands[display] = nil
+        }
         commit(.init(layoutChanged: true))
     }
 
@@ -681,6 +694,7 @@ final class Coordinator: WindowTrackerDelegate {
             model.update(cards: cards, activeID: state.activeWorkspace[display.id], previewSize: previewSize,
                          position: state.strip.position, animation: animated ? StripMotion.select : nil)
             controller.place(stripFrame)
+            updateBand(on: display.id)
         }
         updateCaptureSet()
         updateDimming()
@@ -723,6 +737,47 @@ final class Coordinator: WindowTrackerDelegate {
         let controller = StripController(model: model)
         strips[display] = controller
         return controller
+    }
+
+    /// Shows the edges of the cards behind the front window when the display's active workspace
+    /// is a stack of more than one window.
+    private func updateBand(on display: DisplayID) {
+        guard let active = state.activeWorkspace[display], let band = state.stackBand(of: active) else {
+            bands[display]?.hide()
+            return
+        }
+        let controller = bands[display] ?? makeBand(for: display)
+        // The front window's title may change while it is in use; it is read again as it goes behind.
+        if let front = state.workspace(active)?.stack.front { cardTitles[front] = nil }
+        let cards = band.peeking.compactMap { id -> StackCardModel? in
+            guard let window = state.windows[id] else { return nil }
+            return StackCardModel(id: id, icon: icon(for: window.pid), app: appName(for: window.pid), title: title(of: id))
+        }
+        let hint = config.hotkeys.first { $0.command == .focus(.up) }?.combo.description
+        controller.model.update(cards: cards, hidden: band.hidden, flipHint: hint)
+        controller.show(band.frame)
+    }
+
+    private func makeBand(for display: DisplayID) -> StackBandController {
+        let controller = StackBandController()
+        controller.model.onSelect = { [weak self] id in
+            guard let self else { return }
+            self.commit(self.state.bringToFront(id))
+        }
+        bands[display] = controller
+        return controller
+    }
+
+    private func appName(for pid: pid_t) -> String {
+        demo?.appName(for: pid) ?? tracker.application(for: pid)?.localizedName
+            ?? NSRunningApplication(processIdentifier: pid)?.localizedName ?? "窗口"
+    }
+
+    private func title(of id: WindowID) -> String? {
+        if let cached = cardTitles[id] { return cached }
+        let title = demo?.title(for: id) ?? tracker.element(for: id)?.title
+        if let title { cardTitles[id] = title }
+        return title
     }
 
     private func cardModel(for ws: Workspace, in available: CGRect) -> CardModel {

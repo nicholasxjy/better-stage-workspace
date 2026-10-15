@@ -31,7 +31,8 @@ final class DemoContent: FrameSource {
          (.terminal, CGRect(x: 0.52, y: 0.46, width: 0.45, height: 0.5), "zsh — swift test")],
         [(.browser, CGRect(x: 0.07, y: 0.05, width: 0.82, height: 0.88), "Apple Developer")],
         [(.notes, CGRect(x: 0.04, y: 0.12, width: 0.38, height: 0.72), "资料摘录"),
-         (.browser, CGRect(x: 0.34, y: 0.05, width: 0.62, height: 0.82), "ScreenCaptureKit")],
+         (.browser, CGRect(x: 0.34, y: 0.05, width: 0.62, height: 0.82), "ScreenCaptureKit"),
+         (.terminal, CGRect(x: 0.2, y: 0.3, width: 0.5, height: 0.5), "zsh — swift build")],
         [(.chat, CGRect(x: 0.18, y: 0.1, width: 0.56, height: 0.78), "信息")],
         [(.music, CGRect(x: 0.1, y: 0.14, width: 0.58, height: 0.62), "音乐"),
          (.terminal, CGRect(x: 0.6, y: 0.5, width: 0.36, height: 0.42), "htop")],
@@ -52,14 +53,14 @@ final class DemoContent: FrameSource {
         self.hub = hub
     }
 
-    /// Built-in configuration: "代码" and "资料" tile, "设计" uses free layout.
+    /// Built-in configuration: "代码" tiles, "设计" uses free layout, "资料" stacks its windows.
     /// `--position top|left|right` previews the other sidebar positions.
     static func config() -> ConfigLoadResult {
         let args = CommandLine.arguments
         let position = args.firstIndex(of: "--position").flatMap { args.indices.contains($0 + 1) ? args[$0 + 1] : nil } ?? "left"
         let json = """
         {
-          "workspaces": [ { "name": "代码" }, { "name": "设计", "layout": "float" }, { "name": "资料" }, { "name": "聊天" }, {}, {}, {} ],
+          "workspaces": [ { "name": "代码" }, { "name": "设计", "layout": "float" }, { "name": "资料", "layout": "stack" }, { "name": "聊天" }, {}, {}, {} ],
           "gaps": { "outer": 12, "inner": 8 },
           "sidebar": { "position": "\(position)" }
         }
@@ -89,6 +90,14 @@ final class DemoContent: FrameSource {
             }
             if let originalActive { _ = state.switchTo(originalActive, now: .distantPast) }
         }
+    }
+
+    func title(for id: WindowID) -> String? { windows[id]?.title }
+
+    func appName(for pid: pid_t) -> String? {
+        guard let bundle = Self.apps.values.first(where: { $0.pid == pid })?.bundle else { return nil }
+        return NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle)
+            .map { FileManager.default.displayName(atPath: $0.path).replacingOccurrences(of: ".app", with: "") }
     }
 
     func icon(for pid: pid_t) -> NSImage? {
